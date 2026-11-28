@@ -3,28 +3,28 @@ use crate::config::CompiledConfig;
 use crate::rules::{AccountId, Action, Decision, canonical_ip};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt;
+use std::future::poll_fn;
 use std::hash::{Hash, Hasher};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::{
-    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, copy_bidirectional_with_sizes,
-};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpSocket, TcpStream, lookup_host};
-use tokio::sync::{Mutex as AsyncMutex, Semaphore, watch};
+use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::time::timeout;
 use tracing::{Level, debug, enabled, error, info, trace, warn};
 
 const INITIAL_BUF_SIZE: usize = 2048;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
-// Leave 64B headroom for allocator metadata so musl mallocng reuses 32 KiB slabs instead of mmap/munmap
-const RELAY_BUF_SIZE: usize = 32 * 1024 - 64;
+const RELAY_BUF_SIZE: usize = 64 * 1024;
+const MAX_OVERFLOW_BUFS: usize = 32;
 const LISTEN_BACKLOG: u32 = 4096;
 
 const DNS_SHARDS: usize = 16;
@@ -32,6 +32,101 @@ const DNS_MAX_PER_SHARD: usize = 32;
 const DNS_TTL: Duration = Duration::from_secs(5);
 
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
+static OVERFLOW_BUFS: Mutex<Vec<Box<[u8; RELAY_BUF_SIZE]>>> = Mutex::new(Vec::new());
+
+thread_local! {
+    static TLS_RELAY_BUF: Cell<Option<Box<[u8; RELAY_BUF_SIZE]>>> = const { Cell::new(None) };
+}
+
+#[inline]
+fn take_relay_buf() -> Box<[u8; RELAY_BUF_SIZE]> {
+    if let Some(b) = TLS_RELAY_BUF.with(|c| c.take()) {
+        return b;
+    }
+    if let Ok(mut pool) = OVERFLOW_BUFS.lock()
+        && let Some(b) = pool.pop()
+    {
+        return b;
+    }
+    vec![0u8; RELAY_BUF_SIZE]
+        .into_boxed_slice()
+        .try_into()
+        .unwrap()
+}
+
+#[inline]
+fn put_relay_buf(buf: Box<[u8; RELAY_BUF_SIZE]>) {
+    let leftover = TLS_RELAY_BUF.with(|c| {
+        if let Some(existing) = c.take() {
+            c.set(Some(existing));
+            Some(buf)
+        } else {
+            c.set(Some(buf));
+            None
+        }
+    });
+    if let Some(b) = leftover
+        && let Ok(mut pool) = OVERFLOW_BUFS.lock()
+        && pool.len() < MAX_OVERFLOW_BUFS
+    {
+        pool.push(b);
+    }
+}
+
+#[allow(clippy::vec_box)]
+static OVERFLOW_HS_BUFS: Mutex<Vec<Box<[u8; INITIAL_BUF_SIZE]>>> = Mutex::new(Vec::new());
+
+thread_local! {
+    static TLS_HS_BUF: Cell<Option<Box<[u8; INITIAL_BUF_SIZE]>>> = const { Cell::new(None) };
+}
+
+struct HsBufGuard(Option<Box<[u8; INITIAL_BUF_SIZE]>>);
+
+impl HsBufGuard {
+    #[inline]
+    fn acquire() -> Self {
+        if let Some(b) = TLS_HS_BUF.with(|c| c.take()) {
+            return Self(Some(b));
+        }
+        if let Ok(mut pool) = OVERFLOW_HS_BUFS.lock()
+            && let Some(b) = pool.pop()
+        {
+            return Self(Some(b));
+        }
+        let fresh: Box<[u8; INITIAL_BUF_SIZE]> = vec![0u8; INITIAL_BUF_SIZE]
+            .into_boxed_slice()
+            .try_into()
+            .unwrap();
+        Self(Some(fresh))
+    }
+
+    #[inline]
+    fn as_mut(&mut self) -> &mut [u8; INITIAL_BUF_SIZE] {
+        self.0.as_mut().unwrap()
+    }
+}
+
+impl Drop for HsBufGuard {
+    #[inline]
+    fn drop(&mut self) {
+        let Some(buf) = self.0.take() else { return };
+        let leftover = TLS_HS_BUF.with(|c| {
+            if let Some(existing) = c.take() {
+                c.set(Some(existing));
+                Some(buf)
+            } else {
+                c.set(Some(buf));
+                None
+            }
+        });
+        if let Some(b) = leftover
+            && let Ok(mut pool) = OVERFLOW_HS_BUFS.lock()
+            && pool.len() < MAX_OVERFLOW_BUFS * 2
+        {
+            pool.push(b);
+        }
+    }
+}
 
 const HTTP_400: &[u8] =
     b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -80,6 +175,7 @@ impl DnsCache {
         &self.miss_locks[Self::shard_idx(domain)]
     }
 
+    #[inline]
     fn get(&self, domain: &str) -> Option<Arc<[IpAddr]>> {
         let shard = self.shard_for(domain).read().ok()?;
         let (expires, ips) = shard.get(domain)?;
@@ -105,10 +201,62 @@ impl DnsCache {
     }
 }
 
+/// Compact domain name: domains <= 63 bytes stay inline on the stack (zero heap alloc,
+/// small async Future footprint); longer RFC 1035 names up to 253 bytes spill to `Box<str>`.
+#[derive(Clone)]
+enum InlineDomain {
+    Small { bytes: [u8; 63], len: u8 },
+    Long(Box<str>),
+}
+
+impl InlineDomain {
+    #[inline]
+    fn parse(s: &str) -> Result<Self, &'static str> {
+        let raw = s.as_bytes();
+        if raw.is_empty() || raw.len() > 253 {
+            return Err("invalid domain length");
+        }
+        if raw
+            .iter()
+            .any(|&b| b <= 0x20 || b >= 0x7f || b == b'[' || b == b']')
+        {
+            return Err("invalid domain character");
+        }
+        if raw.len() <= 63 {
+            let mut bytes = [0u8; 63];
+            for (i, &b) in raw.iter().enumerate() {
+                bytes[i] = b.to_ascii_lowercase();
+            }
+            Ok(Self::Small {
+                bytes,
+                len: raw.len() as u8,
+            })
+        } else {
+            Ok(Self::Long(s.to_ascii_lowercase().into_boxed_str()))
+        }
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Small { bytes, len } => {
+                std::str::from_utf8(&bytes[..*len as usize]).unwrap_or("")
+            }
+            Self::Long(s) => s,
+        }
+    }
+}
+
+impl fmt::Debug for InlineDomain {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone)]
 enum TargetHost {
     Ip(IpAddr),
-    Domain(Box<str>),
+    Domain(InlineDomain),
 }
 
 impl TargetHost {
@@ -125,14 +273,7 @@ impl TargetHost {
         if let Ok(ip) = unbracketed.parse::<IpAddr>() {
             return Ok(Self::Ip(canonical_ip(ip)));
         }
-        if s.contains('[') || s.contains(']') || s.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
-            return Err("invalid domain name");
-        }
-        if s.bytes().all(|b| !b.is_ascii_uppercase()) {
-            Ok(Self::Domain(s.into()))
-        } else {
-            Ok(Self::Domain(s.to_ascii_lowercase().into_boxed_str()))
-        }
+        Ok(Self::Domain(InlineDomain::parse(s)?))
     }
 }
 
@@ -140,7 +281,7 @@ impl fmt::Display for TargetHost {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Ip(ip) => write!(f, "{ip}"),
-            Self::Domain(d) => f.write_str(d),
+            Self::Domain(d) => f.write_str(d.as_str()),
         }
     }
 }
@@ -152,29 +293,67 @@ enum ConnectOutcome {
     ConnectFailed,
 }
 
-struct TunnelSession {
-    client: TcpStream,
-    upstream: TcpStream,
+struct DebugMeta {
+    conn_id: u64,
+    peer: SocketAddr,
     proto: &'static str,
     account_id: AccountId,
     target: TargetHost,
     resolved_dst: SocketAddr,
 }
 
-enum ParsedHttpAction {
-    ReplyAndClose(&'static [u8]),
-    Connect {
+struct TunnelSession {
+    client: TcpStream,
+    upstream: TcpStream,
+    debug_meta: Option<Box<DebugMeta>>,
+}
+
+impl TunnelSession {
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn new(
+        client: TcpStream,
+        upstream: TcpStream,
+        conn_id: u64,
+        peer: SocketAddr,
+        proto: &'static str,
         account_id: AccountId,
         target: TargetHost,
-        dst_port: u16,
-        parsed_len: usize,
-    },
-    Forward {
-        account_id: AccountId,
-        target: TargetHost,
-        dst_port: u16,
-        outbound: Vec<u8>,
-    },
+        resolved_dst: SocketAddr,
+    ) -> Self {
+        let debug_meta = enabled!(Level::DEBUG).then(|| {
+            Box::new(DebugMeta {
+                conn_id,
+                peer,
+                proto,
+                account_id,
+                target,
+                resolved_dst,
+            })
+        });
+        Self {
+            client,
+            upstream,
+            debug_meta,
+        }
+    }
+}
+
+struct ServerState {
+    cfg: CompiledConfig,
+    dns: DnsCache,
+    active_conns: AtomicUsize,
+}
+
+struct ConnGuard {
+    state: Arc<ServerState>,
+}
+
+impl Drop for ConnGuard {
+    #[inline]
+    fn drop(&mut self) {
+        self.state.active_conns.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 pub async fn run_server(
@@ -197,9 +376,13 @@ pub async fn run_with_listener(
     shutdown: &mut watch::Receiver<bool>,
 ) -> io::Result<()> {
     let local_addr = listener.local_addr()?;
-    let limiter = Arc::new(Semaphore::new(cfg.max_connections));
-    let dns_cache = Arc::new(DnsCache::new());
-    info!(listen = %local_addr, max_connections = cfg.max_connections, "sec-tunnel listening");
+    let max_conns = cfg.max_connections;
+    let state = Arc::new(ServerState {
+        cfg: (*cfg).clone(),
+        dns: DnsCache::new(),
+        active_conns: AtomicUsize::new(0),
+    });
+    info!(listen = %local_addr, max_connections = max_conns, "sec-tunnel listening");
 
     loop {
         tokio::select! {
@@ -218,17 +401,17 @@ pub async fn run_with_listener(
                     }
                 };
                 let peer = SocketAddr::new(canonical_ip(peer.ip()), peer.port());
-                let Ok(permit) = limiter.clone().try_acquire_owned() else {
+                let prev = state.active_conns.fetch_add(1, Ordering::Relaxed);
+                if prev >= max_conns {
+                    state.active_conns.fetch_sub(1, Ordering::Relaxed);
                     warn!(src = %peer, "max_connections reached, dropping connection");
                     continue;
-                };
-                let cfg = cfg.clone();
-                let dns = dns_cache.clone();
+                }
+                let guard = ConnGuard { state: state.clone() };
                 let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
                 tokio::spawn(async move {
-                    let _permit = permit;
                     let _ = stream.set_nodelay(true);
-                    if let Err(e) = handle_connection(stream, peer, conn_id, &cfg, &dns).await {
+                    if let Err(e) = handle_connection(stream, peer, conn_id, &guard.state).await {
                         debug!(id = conn_id, src = %peer, error = %e, "connection closed with error");
                     }
                 });
@@ -242,27 +425,14 @@ async fn handle_connection(
     stream: TcpStream,
     peer: SocketAddr,
     conn_id: u64,
-    cfg: &CompiledConfig,
-    dns: &DnsCache,
+    state: &ServerState,
 ) -> io::Result<()> {
-    // Establish tunnel in its own scope so initial handshake stack buffers
-    // are dropped from the active path before entering the long-lived relay phase.
-    let Some(session) = establish_tunnel(stream, peer, conn_id, cfg, dns).await? else {
+    let Some(session) = establish_tunnel(stream, peer, conn_id, &state.cfg, &state.dns).await?
+    else {
         return Ok(());
     };
 
-    relay_streams(
-        session.client,
-        session.upstream,
-        cfg.idle_timeout,
-        conn_id,
-        peer,
-        session.proto,
-        cfg.auth.account_name(session.account_id),
-        &session.target,
-        session.resolved_dst,
-    )
-    .await
+    relay_streams(session, state.cfg.idle_timeout, &state.cfg).await
 }
 
 async fn establish_tunnel(
@@ -272,8 +442,9 @@ async fn establish_tunnel(
     cfg: &CompiledConfig,
     dns: &DnsCache,
 ) -> io::Result<Option<TunnelSession>> {
-    let mut buf = [0u8; INITIAL_BUF_SIZE];
-    let n = match timeout(cfg.connect_timeout, stream.read(&mut buf)).await {
+    let mut hs_guard = HsBufGuard::acquire();
+    let buf = hs_guard.as_mut();
+    let n = match timeout(cfg.connect_timeout, stream.read(&mut buf[..])).await {
         Ok(Ok(n)) => n,
         Ok(Err(e)) => return Err(e),
         Err(_) => {
@@ -286,7 +457,7 @@ async fn establish_tunnel(
     }
 
     match buf[0] {
-        0x05 => establish_socks5(stream, peer, conn_id, &mut buf, n, cfg, dns).await,
+        0x05 => establish_socks5(stream, peer, conn_id, buf, n, cfg, dns).await,
         b'A'..=b'Z' => establish_http(stream, peer, conn_id, &buf[..n], cfg, dns).await,
         other => {
             debug!(id = conn_id, src = %peer, first_byte = other, "unsupported protocol byte");
@@ -362,14 +533,16 @@ async fn establish_socks5(
             if start < end {
                 upstream.write_all(&buf[start..end]).await?;
             }
-            Ok(Some(TunnelSession {
-                client: stream,
+            Ok(Some(TunnelSession::new(
+                stream,
                 upstream,
-                proto: "socks5",
+                conn_id,
+                peer,
+                "socks5",
                 account_id,
                 target,
                 resolved_dst,
-            }))
+            )))
         }
         ConnectOutcome::Blocked => {
             let _ = stream
@@ -536,23 +709,41 @@ async fn socks5_handshake_and_request(
     Ok(Some((account_id, target, dst_port)))
 }
 
+enum SyncHttpParsed<'a> {
+    ReplyAndClose(&'static [u8]),
+    Connect {
+        account_id: AccountId,
+        target: TargetHost,
+        dst_port: u16,
+        parsed_len: usize,
+    },
+    Forward {
+        account_id: AccountId,
+        target: TargetHost,
+        dst_port: u16,
+        method: &'a str,
+        origin_path: &'a str,
+        authority_host: &'a str,
+    },
+}
+
 /// Synchronous HTTP header parser so `[httparse::EMPTY_HEADER; 64]` stays off the async state machine.
-fn parse_http_request_sync(
-    raw_buf: &[u8],
+fn parse_http_request_sync<'a>(
+    raw_buf: &'a [u8],
     header_end: usize,
     peer: SocketAddr,
     conn_id: u64,
     cfg: &CompiledConfig,
-) -> ParsedHttpAction {
+) -> SyncHttpParsed<'a> {
     let mut headers = [httparse::EMPTY_HEADER; 64];
     let mut req = httparse::Request::new(&mut headers);
     let parsed_len = match req.parse(&raw_buf[..header_end]) {
         Ok(httparse::Status::Complete(len)) => len,
-        _ => return ParsedHttpAction::ReplyAndClose(HTTP_400),
+        _ => return SyncHttpParsed::ReplyAndClose(HTTP_400),
     };
 
     let (Some(method), Some(raw_path)) = (req.method, req.path) else {
-        return ParsedHttpAction::ReplyAndClose(HTTP_400);
+        return SyncHttpParsed::ReplyAndClose(HTTP_400);
     };
 
     let proxy_auth = req
@@ -564,18 +755,18 @@ fn parse_http_request_sync(
     let account_id = match authenticate_http(proxy_auth, peer, conn_id, cfg) {
         Ok(id) => id,
         Err(AuthFailure::AuthRequired | AuthFailure::InvalidCredentials) => {
-            return ParsedHttpAction::ReplyAndClose(HTTP_407);
+            return SyncHttpParsed::ReplyAndClose(HTTP_407);
         }
         Err(AuthFailure::IpNotAllowed) => {
-            return ParsedHttpAction::ReplyAndClose(HTTP_403);
+            return SyncHttpParsed::ReplyAndClose(HTTP_403);
         }
     };
 
     if method.eq_ignore_ascii_case("CONNECT") {
         let Ok((target, dst_port)) = parse_authority(raw_path, None) else {
-            return ParsedHttpAction::ReplyAndClose(HTTP_400);
+            return SyncHttpParsed::ReplyAndClose(HTTP_400);
         };
-        ParsedHttpAction::Connect {
+        SyncHttpParsed::Connect {
             account_id,
             target,
             dst_port,
@@ -591,26 +782,16 @@ fn parse_http_request_sync(
         let Ok((target, dst_port, origin_path, authority_host)) =
             parse_http_forward_target(raw_path, host_hdr)
         else {
-            return ParsedHttpAction::ReplyAndClose(HTTP_400);
+            return SyncHttpParsed::ReplyAndClose(HTTP_400);
         };
 
-        let body_tail = &raw_buf[parsed_len..];
-        let mut outbound = build_forwarded_http_request(
-            method,
-            origin_path,
-            authority_host,
-            req.headers,
-            header_end + body_tail.len(),
-        );
-        if !body_tail.is_empty() {
-            outbound.extend_from_slice(body_tail);
-        }
-
-        ParsedHttpAction::Forward {
+        SyncHttpParsed::Forward {
             account_id,
             target,
             dst_port,
-            outbound,
+            method,
+            origin_path,
+            authority_host,
         }
     }
 }
@@ -649,11 +830,11 @@ async fn establish_http(
     };
 
     match parse_http_request_sync(raw_buf, header_end, peer, conn_id, cfg) {
-        ParsedHttpAction::ReplyAndClose(bytes) => {
+        SyncHttpParsed::ReplyAndClose(bytes) => {
             let _ = stream.write_all(bytes).await;
             Ok(None)
         }
-        ParsedHttpAction::Connect {
+        SyncHttpParsed::Connect {
             account_id,
             target,
             dst_port,
@@ -676,14 +857,16 @@ async fn establish_http(
                     if parsed_len < raw_buf.len() {
                         upstream.write_all(&raw_buf[parsed_len..]).await?;
                     }
-                    Ok(Some(TunnelSession {
-                        client: stream,
+                    Ok(Some(TunnelSession::new(
+                        stream,
                         upstream,
-                        proto: "http-connect",
+                        conn_id,
+                        peer,
+                        "http-connect",
                         account_id,
                         target,
                         resolved_dst,
-                    }))
+                    )))
                 }
                 ConnectOutcome::Blocked => {
                     let _ = stream.write_all(HTTP_403).await;
@@ -695,11 +878,13 @@ async fn establish_http(
                 }
             }
         }
-        ParsedHttpAction::Forward {
+        SyncHttpParsed::Forward {
             account_id,
             target,
             dst_port,
-            outbound,
+            method,
+            origin_path,
+            authority_host,
         } => {
             match authorize_and_connect(
                 cfg, dns, "http", conn_id, peer, account_id, &target, dst_port,
@@ -707,15 +892,28 @@ async fn establish_http(
             .await
             {
                 ConnectOutcome::Connected(mut upstream, resolved_dst) => {
-                    upstream.write_all(&outbound).await?;
-                    Ok(Some(TunnelSession {
-                        client: stream,
+                    let mut scratch = take_relay_buf();
+                    let out_len = serialize_forwarded_http_sync(
+                        raw_buf,
+                        header_end,
+                        method,
+                        origin_path,
+                        authority_host,
+                        &mut scratch,
+                    );
+                    let write_res = upstream.write_all(&scratch[..out_len]).await;
+                    put_relay_buf(scratch);
+                    write_res?;
+                    Ok(Some(TunnelSession::new(
+                        stream,
                         upstream,
-                        proto: "http",
+                        conn_id,
+                        peer,
+                        "http",
                         account_id,
                         target,
                         resolved_dst,
-                    }))
+                    )))
                 }
                 ConnectOutcome::Blocked => {
                     let _ = stream.write_all(HTTP_403).await;
@@ -734,7 +932,8 @@ async fn read_http_header_slow(
     stream: &mut TcpStream,
     buf: &mut Vec<u8>,
 ) -> io::Result<Option<usize>> {
-    let mut scratch = [0u8; 2048];
+    let mut scratch_guard = HsBufGuard::acquire();
+    let scratch = scratch_guard.as_mut();
     loop {
         let scan_from = buf.len().saturating_sub(3);
         if buf.len() >= MAX_HTTP_HEADER_BYTES {
@@ -899,25 +1098,40 @@ fn is_in_connection_header(headers: &[httparse::Header<'_>], target_name: &str) 
         .any(|tok| tok.trim().eq_ignore_ascii_case(target_name))
 }
 
-fn build_forwarded_http_request(
+fn serialize_forwarded_http_sync(
+    raw_buf: &[u8],
+    header_end: usize,
     method: &str,
     origin_path: &str,
     authority_host: &str,
-    headers: &[httparse::Header<'_>],
-    approx_cap: usize,
-) -> Vec<u8> {
-    let mut out = Vec::with_capacity(approx_cap + 32);
-    out.extend_from_slice(method.as_bytes());
-    out.push(b' ');
-    out.extend_from_slice(origin_path.as_bytes());
-    out.extend_from_slice(b" HTTP/1.1\r\n");
+    out: &mut [u8; RELAY_BUF_SIZE],
+) -> usize {
+    let mut headers = [httparse::EMPTY_HEADER; 64];
+    let mut req = httparse::Request::new(&mut headers);
+    let parsed_len = match req.parse(&raw_buf[..header_end]) {
+        Ok(httparse::Status::Complete(len)) => len,
+        _ => header_end,
+    };
 
-    let has_conn_hdr = headers
+    let mut pos = 0usize;
+    let mut push = |bytes: &[u8]| {
+        let end = pos + bytes.len();
+        out[pos..end].copy_from_slice(bytes);
+        pos = end;
+    };
+
+    push(method.as_bytes());
+    push(b" ");
+    push(origin_path.as_bytes());
+    push(b" HTTP/1.1\r\n");
+
+    let hdrs: &[httparse::Header<'_>] = req.headers;
+    let has_conn_hdr = hdrs
         .iter()
         .any(|h| h.name.eq_ignore_ascii_case("connection"));
 
     let mut has_host = false;
-    for h in headers {
+    for h in hdrs {
         let name = h.name;
         if name.eq_ignore_ascii_case("proxy-authorization")
             || name.eq_ignore_ascii_case("proxy-connection")
@@ -926,26 +1140,31 @@ fn build_forwarded_http_request(
             || name.eq_ignore_ascii_case("te")
             || name.eq_ignore_ascii_case("trailer")
             || name.eq_ignore_ascii_case("upgrade")
-            || (has_conn_hdr && is_in_connection_header(headers, name))
+            || (has_conn_hdr && is_in_connection_header(hdrs, name))
         {
             continue;
         }
         if name.eq_ignore_ascii_case("host") {
             has_host = true;
         }
-        out.extend_from_slice(name.as_bytes());
-        out.extend_from_slice(b": ");
-        out.extend_from_slice(h.value);
-        out.extend_from_slice(b"\r\n");
+        push(name.as_bytes());
+        push(b": ");
+        push(h.value);
+        push(b"\r\n");
     }
 
     if !has_host {
-        out.extend_from_slice(b"Host: ");
-        out.extend_from_slice(authority_host.as_bytes());
-        out.extend_from_slice(b"\r\n");
+        push(b"Host: ");
+        push(authority_host.as_bytes());
+        push(b"\r\n");
     }
-    out.extend_from_slice(b"Connection: close\r\n\r\n");
-    out
+    push(b"Connection: close\r\n\r\n");
+
+    let tail = &raw_buf[parsed_len..];
+    if !tail.is_empty() {
+        push(tail);
+    }
+    pos
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -993,7 +1212,7 @@ async fn authorize_and_connect(
         );
     }
 
-    // 2. Controlled DNS Resolution (with bounded short-TTL cache; Output ACL still runs on every IP)
+    // 2. Controlled DNS Resolution (bounded 5s singleflight cache; Output ACL runs on every IP)
     let mut single_ip = [IpAddr::V4(Ipv4Addr::UNSPECIFIED); 1];
     let cached_ips: Arc<[IpAddr]>;
     let candidates: &[IpAddr] = match target {
@@ -1002,22 +1221,24 @@ async fn authorize_and_connect(
             &single_ip
         }
         TargetHost::Domain(domain) => {
-            if let Some(hit) = dns.get(domain) {
+            let domain_str = domain.as_str();
+            if let Some(hit) = dns.get(domain_str) {
                 cached_ips = hit;
                 &cached_ips
             } else {
-                let _miss_guard = dns.miss_lock(domain).lock().await;
-                if let Some(hit) = dns.get(domain) {
+                let _miss_guard = dns.miss_lock(domain_str).lock().await;
+                if let Some(hit) = dns.get(domain_str) {
                     cached_ips = hit;
                     &cached_ips
                 } else {
-                    trace!(id = conn_id, proto, domain = %domain, dst_port, "resolving target domain");
-                    match timeout(
-                        cfg.connect_timeout,
-                        lookup_host((domain.as_ref(), dst_port)),
-                    )
-                    .await
-                    {
+                    trace!(
+                        id = conn_id,
+                        proto,
+                        domain = domain_str,
+                        dst_port,
+                        "resolving target domain"
+                    );
+                    match timeout(cfg.connect_timeout, lookup_host((domain_str, dst_port))).await {
                         Ok(Ok(addrs)) => {
                             let mut ips = Vec::with_capacity(4);
                             for addr in addrs {
@@ -1027,20 +1248,30 @@ async fn authorize_and_connect(
                                 }
                             }
                             if ips.is_empty() {
-                                debug!(id = conn_id, proto, domain = %domain, "DNS returned no addresses");
+                                debug!(
+                                    id = conn_id,
+                                    proto,
+                                    domain = domain_str,
+                                    "DNS returned no addresses"
+                                );
                                 return ConnectOutcome::DnsFailed;
                             }
                             let arc_ips: Arc<[IpAddr]> = ips.into();
-                            dns.insert(domain, arc_ips.clone());
+                            dns.insert(domain_str, arc_ips.clone());
                             cached_ips = arc_ips;
                             &cached_ips
                         }
                         Ok(Err(e)) => {
-                            debug!(id = conn_id, proto, domain = %domain, error = %e, "DNS lookup failed");
+                            debug!(id = conn_id, proto, domain = domain_str, error = %e, "DNS lookup failed");
                             return ConnectOutcome::DnsFailed;
                         }
                         Err(_) => {
-                            debug!(id = conn_id, proto, domain = %domain, "DNS lookup timed out");
+                            debug!(
+                                id = conn_id,
+                                proto,
+                                domain = domain_str,
+                                "DNS lookup timed out"
+                            );
                             return ConnectOutcome::DnsFailed;
                         }
                     }
@@ -1251,82 +1482,182 @@ fn log_decision(
     }
 }
 
-struct ActivityStream<'a, S> {
-    inner: S,
-    active: &'a AtomicBool,
+/// Opportunistic zero-allocation one-way pipe: borrows a worker thread-local 64 KiB
+/// L2-hot scratch buffer during active poll cycles and immediately releases it when
+/// empty (`pos == cap`), holding a buffer across `Poll::Pending` only under socket
+/// write backpressure (`pos < cap`).
+struct ZeroAllocHalfPipe {
+    held: Option<Box<[u8; RELAY_BUF_SIZE]>>,
+    pos: usize,
+    cap: usize,
+    read_done: bool,
+    done: bool,
+    amt: u64,
 }
 
-impl<'a, S> ActivityStream<'a, S> {
+impl ZeroAllocHalfPipe {
     #[inline]
-    fn new(inner: S, active: &'a AtomicBool) -> Self {
-        Self { inner, active }
-    }
-
-    #[inline]
-    fn touch(&self) {
-        if !self.active.load(Ordering::Relaxed) {
-            self.active.store(true, Ordering::Relaxed);
+    const fn new() -> Self {
+        Self {
+            held: None,
+            pos: 0,
+            cap: 0,
+            read_done: false,
+            done: false,
+            amt: 0,
         }
     }
-}
 
-impl<S: AsyncRead + Unpin> AsyncRead for ActivityStream<'_, S> {
     #[inline]
-    fn poll_read(
-        mut self: Pin<&mut Self>,
+    fn touch(active: &AtomicBool) {
+        if !active.load(Ordering::Relaxed) {
+            active.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn poll_copy<R, W>(
+        &mut self,
         cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let before = buf.filled().len();
-        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
-        if matches!(res, Poll::Ready(Ok(()))) && buf.filled().len() > before {
-            self.touch();
+        mut reader: Pin<&mut R>,
+        mut writer: Pin<&mut W>,
+        active: &AtomicBool,
+    ) -> Poll<io::Result<()>>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        if self.done {
+            return Poll::Ready(Ok(()));
         }
-        res
+
+        let mut buf = match self.held.take() {
+            Some(b) => b,
+            None => take_relay_buf(),
+        };
+
+        loop {
+            while self.pos < self.cap {
+                match writer.as_mut().poll_write(cx, &buf[self.pos..self.cap]) {
+                    Poll::Pending => {
+                        self.held = Some(buf);
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(Err(e)) => {
+                        put_relay_buf(buf);
+                        return Poll::Ready(Err(e));
+                    }
+                    Poll::Ready(Ok(0)) => {
+                        put_relay_buf(buf);
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "write zero byte into tunnel",
+                        )));
+                    }
+                    Poll::Ready(Ok(w)) => {
+                        self.pos += w;
+                        self.amt += w as u64;
+                        Self::touch(active);
+                    }
+                }
+            }
+
+            if self.read_done {
+                match writer.as_mut().poll_flush(cx) {
+                    Poll::Pending => {
+                        put_relay_buf(buf);
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(Err(e)) => {
+                        put_relay_buf(buf);
+                        return Poll::Ready(Err(e));
+                    }
+                    Poll::Ready(Ok(())) => {}
+                }
+                match writer.as_mut().poll_shutdown(cx) {
+                    Poll::Pending => {
+                        put_relay_buf(buf);
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(Err(e)) => {
+                        put_relay_buf(buf);
+                        return Poll::Ready(Err(e));
+                    }
+                    Poll::Ready(Ok(())) => {
+                        put_relay_buf(buf);
+                        self.done = true;
+                        return Poll::Ready(Ok(()));
+                    }
+                }
+            }
+
+            let mut rbuf = ReadBuf::new(&mut *buf);
+            match reader.as_mut().poll_read(cx, &mut rbuf) {
+                Poll::Pending => {
+                    put_relay_buf(buf);
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err(e)) => {
+                    put_relay_buf(buf);
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Ready(Ok(())) => {
+                    let n = rbuf.filled().len();
+                    if n == 0 {
+                        self.read_done = true;
+                    } else {
+                        self.pos = 0;
+                        self.cap = n;
+                        Self::touch(active);
+                    }
+                }
+            }
+        }
     }
 }
 
-impl<S: AsyncWrite + Unpin> AsyncWrite for ActivityStream<'_, S> {
+impl Drop for ZeroAllocHalfPipe {
     #[inline]
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
-        if matches!(res, Poll::Ready(Ok(n)) if n > 0) {
-            self.touch();
+    fn drop(&mut self) {
+        if let Some(buf) = self.held.take() {
+            put_relay_buf(buf);
         }
-        res
-    }
-
-    #[inline]
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-
-    #[inline]
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+async fn copy_bidirectional_zero_alloc(
+    mut client: TcpStream,
+    mut upstream: TcpStream,
+    active: &AtomicBool,
+) -> io::Result<(u64, u64)> {
+    let (mut cr, mut cw) = client.split();
+    let (mut ur, mut uw) = upstream.split();
+    let mut c_to_u = ZeroAllocHalfPipe::new();
+    let mut u_to_c = ZeroAllocHalfPipe::new();
+
+    poll_fn(|cx| {
+        let r1 = c_to_u.poll_copy(cx, Pin::new(&mut cr), Pin::new(&mut uw), active)?;
+        let r2 = u_to_c.poll_copy(cx, Pin::new(&mut ur), Pin::new(&mut cw), active)?;
+        if r1.is_ready() && r2.is_ready() {
+            Poll::Ready(Ok((c_to_u.amt, u_to_c.amt)))
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
 async fn relay_streams(
-    client: TcpStream,
-    upstream: TcpStream,
+    session: TunnelSession,
     idle_timeout: Duration,
-    conn_id: u64,
-    peer: SocketAddr,
-    proto: &'static str,
-    account: &str,
-    target: &TargetHost,
-    resolved_dst: SocketAddr,
+    cfg: &CompiledConfig,
 ) -> io::Result<()> {
-    let start_time = enabled!(Level::DEBUG).then(Instant::now);
+    let TunnelSession {
+        client,
+        upstream,
+        debug_meta,
+    } = session;
+    let start_time = debug_meta.is_some().then(Instant::now);
     let active = AtomicBool::new(false);
-    let mut c = ActivityStream::new(client, &active);
-    let mut u = ActivityStream::new(upstream, &active);
 
     let idle_watchdog = async {
         loop {
@@ -1338,16 +1669,16 @@ async fn relay_streams(
     };
 
     tokio::select! {
-        res = copy_bidirectional_with_sizes(&mut c, &mut u, RELAY_BUF_SIZE, RELAY_BUF_SIZE) => {
+        res = copy_bidirectional_zero_alloc(client, upstream, &active) => {
             let (tx_bytes, rx_bytes) = res?;
-            if let Some(t0) = start_time {
+            if let (Some(meta), Some(t0)) = (debug_meta, start_time) {
                 debug!(
-                    id = conn_id,
-                    src = %peer,
-                    proto,
-                    account,
-                    target = %target,
-                    dst = %resolved_dst,
+                    id = meta.conn_id,
+                    src = %meta.peer,
+                    proto = meta.proto,
+                    account = cfg.auth.account_name(meta.account_id),
+                    target = %meta.target,
+                    dst = %meta.resolved_dst,
                     tx_bytes,
                     rx_bytes,
                     duration_ms = t0.elapsed().as_millis() as u64,
@@ -1357,16 +1688,18 @@ async fn relay_streams(
             Ok(())
         }
         _ = idle_watchdog => {
-            debug!(
-                id = conn_id,
-                src = %peer,
-                proto,
-                account,
-                target = %target,
-                dst = %resolved_dst,
-                idle_secs = idle_timeout.as_secs(),
-                "closing idle tunnel"
-            );
+            if let Some(meta) = debug_meta {
+                debug!(
+                    id = meta.conn_id,
+                    src = %meta.peer,
+                    proto = meta.proto,
+                    account = cfg.auth.account_name(meta.account_id),
+                    target = %meta.target,
+                    dst = %meta.resolved_dst,
+                    idle_secs = idle_timeout.as_secs(),
+                    "closing idle tunnel"
+                );
+            }
             Ok(())
         }
     }

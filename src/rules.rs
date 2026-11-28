@@ -119,25 +119,39 @@ impl EndpointFilter {
 
     #[inline]
     pub fn matches(&self, ip: IpAddr, port: u16) -> bool {
-        let hit = match canonical_ip(ip) {
-            IpAddr::V4(addr) => {
-                let bits = u32::from(addr);
-                self.v4.iter().any(|it| it.matches(bits, port))
-            }
-            IpAddr::V6(addr) => {
-                let bits = u128::from(addr);
-                self.v6.iter().any(|it| it.matches(bits, port))
-            }
+        self.matches_bits(IpBits::from_ip(ip), port)
+    }
+
+    #[inline]
+    fn matches_bits(&self, ip: IpBits, port: u16) -> bool {
+        let hit = match ip {
+            IpBits::V4(bits) => self.v4.iter().any(|it| it.matches(bits, port)),
+            IpBits::V6(bits) => self.v6.iter().any(|it| it.matches(bits, port)),
         };
         if self.inverted { !hit } else { hit }
     }
 
     #[inline]
     pub fn matches_ip(&self, ip: IpAddr) -> bool {
-        self.matches(ip, 0)
+        self.matches_bits(IpBits::from_ip(ip), 0)
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum IpBits {
+    V4(u32),
+    V6(u128),
+}
+
+impl IpBits {
+    #[inline]
+    fn from_ip(ip: IpAddr) -> Self {
+        match canonical_ip(ip) {
+            IpAddr::V4(v4) => Self::V4(u32::from(v4)),
+            IpAddr::V6(v6) => Self::V6(u128::from(v6)),
+        }
+    }
+}
 #[derive(Debug, Clone, Copy)]
 struct PortRange {
     min: u16,
@@ -363,7 +377,7 @@ pub struct CompiledChain {
 impl CompiledChain {
     #[inline]
     pub fn eval_input(&self, src_ip: IpAddr, src_port: u16, account: AccountId) -> Decision<'_> {
-        let src_ip = canonical_ip(src_ip);
+        let src_bits = IpBits::from_ip(src_ip);
         for rule in &self.rules {
             if rule.account.as_ref().is_some_and(|f| !f.matches(account)) {
                 continue;
@@ -374,7 +388,7 @@ impl CompiledChain {
             if rule
                 .src_ip
                 .as_ref()
-                .is_some_and(|f| !f.matches(src_ip, src_port))
+                .is_some_and(|f| !f.matches_bits(src_bits, src_port))
             {
                 continue;
             }
@@ -397,8 +411,8 @@ impl CompiledChain {
         dst_port: u16,
         account: AccountId,
     ) -> Decision<'_> {
-        let src_ip = canonical_ip(src_ip);
-        let dst_ip = canonical_ip(dst_ip);
+        let src_bits = IpBits::from_ip(src_ip);
+        let dst_bits = IpBits::from_ip(dst_ip);
         for rule in &self.rules {
             if rule.account.as_ref().is_some_and(|f| !f.matches(account)) {
                 continue;
@@ -412,14 +426,14 @@ impl CompiledChain {
             if rule
                 .dst_ip
                 .as_ref()
-                .is_some_and(|f| !f.matches(dst_ip, dst_port))
+                .is_some_and(|f| !f.matches_bits(dst_bits, dst_port))
             {
                 continue;
             }
             if rule
                 .src_ip
                 .as_ref()
-                .is_some_and(|f| !f.matches(src_ip, src_port))
+                .is_some_and(|f| !f.matches_bits(src_bits, src_port))
             {
                 continue;
             }
