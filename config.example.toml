@@ -1,0 +1,84 @@
+# sec-tunnel sample configuration
+# Hardened container exit-node profile:
+# - Only LAN/VPN/container subnets + valid accounts may enter
+# - All private/LAN/VPN/loopback/link-local/metadata destinations are dropped after DNS resolution
+
+[server]
+listen = "0.0.0.0:1080"
+connect_timeout_secs = 10
+idle_timeout_secs = 300
+max_connections = 4096
+
+[log]
+# Levels: off | error | warn | info | debug | trace
+level = "info"
+
+[auth]
+# Set to false to allow unauthenticated clients (matched as account = "anonymous")
+require_auth = true
+# Optional IP allowlist when require_auth = false:
+# anonymous_allow_ips = "172.24.0.0/16"
+
+[[auth.accounts]]
+username = "container-app"
+password = "change-me-strong-secret"
+# Restrict where this credential can be used from (Docker isolated subnet / WireGuard VPN)
+allow_ips = "172.24.0.0/16,10.8.0.0/24"
+
+[[auth.accounts]]
+username = "ops-runner"
+password = "change-me-ops-secret"
+allow_ips = "10.8.0.0/24,192.168.10.0/24"
+
+# -----------------------------------------------------------------------------
+# INPUT CHAIN (evaluated BEFORE DNS lookup on client ingress: srcip, srcport, account)
+# -----------------------------------------------------------------------------
+[input]
+default_action = "drop"
+log_default_drop = true
+
+[[input.rules]]
+name = "allow-known-containers-and-vpn"
+action = "accept"
+srcip = "172.24.0.0/16,10.8.0.0/24,192.168.10.0/24"
+account = "container-app,ops-runner"
+log = false
+
+# -----------------------------------------------------------------------------
+# OUTPUT CHAIN (evaluated AFTER DNS lookup against every resolved dstip & dstport)
+# -----------------------------------------------------------------------------
+[output]
+default_action = "drop"
+log_default_drop = true
+
+# Explicitly drop & log attempts to reach loopback, RFC1918 LAN, CGNAT/Tailscale VPN,
+# link-local / cloud metadata (169.254.169.254), multicast, and IPv6 local ranges.
+[[output.rules]]
+name = "block-private-lan-vpn-metadata"
+action = "drop"
+dstip = "0.0.0.0/8,10.0.0.0/8,100.64.0.0/10,127.0.0.0/8,169.254.0.0/16,172.16.0.0/12,192.168.0.0/16,224.0.0.0/4,240.0.0.0/4,::/128,::1/128,fc00::/7,fe80::/10,ff00::/8"
+log = true
+
+# Example ip:port shorthand: block SMTP egress even to public IPs
+[[output.rules]]
+name = "block-public-smtp"
+action = "drop"
+dstport = "25,465,587"
+log = true
+
+# Allow container-app to reach public HTTP/HTTPS only (using '!' negated private list as defense-in-depth)
+[[output.rules]]
+name = "allow-container-web-egress"
+action = "accept"
+account = "container-app"
+dstip = "!10.0.0.0/8,100.64.0.0/10,127.0.0.0/8,169.254.0.0/16,172.16.0.0/12,192.168.0.0/16,::1/128,fc00::/7,fe80::/10"
+dstport = "80,443"
+log = false
+
+# Allow ops-runner broader public TCP ports (e.g. git SSH 22, HTTP/HTTPS, custom registries)
+[[output.rules]]
+name = "allow-ops-egress"
+action = "accept"
+account = "ops-runner"
+dstport = "22,80,443,5000,8080-8443"
+log = true

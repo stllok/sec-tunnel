@@ -1,0 +1,45 @@
+services:
+  sec-tunnel:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ghcr.io/your-org/sec-tunnel:latest
+    container_name: sec-tunnel
+    restart: unless-stopped
+    command: ["--config", "/etc/sec-tunnel/config.toml"]
+    # Bind ONLY to a LAN/VPN interface IP on the host (never 0.0.0.0 on a public VPS)
+    ports:
+      - "${BIND_IP:-127.0.0.1}:1080:1080/tcp"
+    volumes:
+      - ./config.toml:/etc/sec-tunnel/config.toml:ro
+    networks:
+      - isolated_apps
+      - public_egress
+    read_only: true
+    user: "65532:65532"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  # Example hardened workload container with no direct internet route;
+  # can only exit via sec-tunnel and cannot reach host LAN/VPN.
+  # app:
+  #   image: alpine:3
+  #   networks:
+  #     - isolated_apps
+  #   environment:
+  #     HTTP_PROXY: "http://container-app:change-me-strong-secret@sec-tunnel:1080"
+  #     HTTPS_PROXY: "http://container-app:change-me-strong-secret@sec-tunnel:1080"
+  #     ALL_PROXY: "socks5h://container-app:change-me-strong-secret@sec-tunnel:1080"
+  #   command: ["sh", "-c", "sleep infinity"]
+
+networks:
+  isolated_apps:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.24.0.0/16
+  public_egress:
+    driver: bridge

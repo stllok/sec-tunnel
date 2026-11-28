@@ -1,0 +1,22 @@
+[package]
+name = "sec-tunnel"
+version = "0.1.0"
+edition = "2024"
+description = "Lightweight HTTP/HTTPS/SOCKS5 exit proxy with compiled ACL rulesets"
+license = "MIT"
+
+[dependencies]
+base64 = { version = "0.23", default-features = false, features = ["std"] }
+httparse = "1.10"
+ipnet = "2.12"
+serde = { version = "1.0", features = ["derive"] }
+tokio = { version = "1.54", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+toml = { version = "1.2", default-features = false, features = ["display", "parse", "serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["ansi", "fmt", "std"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

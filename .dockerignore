@@ -1,0 +1,7 @@
+/target
+/.git
+/.github
+/tests
+/examples
+/config.toml
+*.md
